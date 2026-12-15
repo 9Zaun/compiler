@@ -1,0 +1,14 @@
+# compiled binary
+bench
+*.dSYM/
+
+# reference matrices from make_ref.py (big binary files, regenerable)
+
+ref/
+*.f32
+
+# Python and macOS clutter
+
+__pycache__/
+*.pyc
+.DS_Store
