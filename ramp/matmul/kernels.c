@@ -2,6 +2,11 @@
 // Order of work (see ../README.md): naive -> the 6 loop orders -> blocked -> NEON -> threaded.
 #include "kernels.h"
 #include <string.h>
+
+#ifndef BS
+#define BS 104
+#endif
+
 // TODO: the textbook triple loop. Write it first; it is your correctness baseline.
 int mm_naive(int M, int N, int K, const float *A, const float *B, float *C) {
     (void)M;(void)N;(void)K;(void)A;(void)B;(void)C;
@@ -115,7 +120,34 @@ int mm_kji(int M, int N, int K, const float *A, const float *B, float *C) {
 }
 
 // TODO: cache blocking. Choose block sizes from your measured L1/L2 sizes (sysctl hw.l1dcachesize, hw.l2cachesize).
-int mm_blocked(int M, int N, int K, const float *A, const float *B, float *C) { (void)M;(void)N;(void)K;(void)A;(void)B;(void)C; return -1; }
+int mm_blocked(int M, int N, int K, const float *A, const float *B, float *C) {
+        (void)M;(void)N;(void)K;(void)A;(void)B;(void)C;
+
+        memset(C, 0, (size_t)M * N * sizeof(float));
+
+        int b = BS;
+        for(int i = 0; i < M; i+=b){
+            for(int k = 0; k < K; k+=b){
+                for(int j = 0; j < N; j+=b){
+                    for(int i1 = i; i1 < (i+b<M ? (i+b) : (M)); i1++){
+                        for(int k1 = k; k1 < (k+b<K ? (k+b) : (K)); k1++){
+                            float r1 = A[i1*K+k1];
+                            for(int j1 = j; j1 < (j+b<N ? (j+b) : (N)); j1++){
+                                C[i1*N+j1] += r1*B[k1*N+j1];
+                            }
+                        }
+                    }
+                }
+
+            }
+        }
+
+
+
+
+
+        return 0;
+}
 
 // TODO: NEON (arm64 only). #include <arm_neon.h>; register-block a small tile of C in float32x4_t accumulators.
 int mm_neon(int M, int N, int K, const float *A, const float *B, float *C) { (void)M;(void)N;(void)K;(void)A;(void)B;(void)C; return -1; }

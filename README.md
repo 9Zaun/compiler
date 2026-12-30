@@ -111,7 +111,7 @@ Any value of N > 992 will produce a matrix whose column strips will not even fit
  - The `sum` add chain is the limit, and the L2 fetches overlap with the waiting.
  - The hardware prefetcher fetches the strided column ahead of time.
  
- The test proposed there: `ikj` has no add chain in its inner loop.
+ The test proposed there: `ikj` has no add chain in its inner loop.s
  
  ### Results
  ![6 loop orders GFLOP/s vs N](ramp/matmul/loops.png)
@@ -166,6 +166,113 @@ Any value of N > 992 will produce a matrix whose column strips will not even fit
  3. **Exact set mapping for the power-of-two slowdowns.** This needs L1's associativity, which `sysctl` doesn't report.
  4. **Whether early loads come from the CPU looking ahead in the loop or from the prefetcher.** The data doesn't separate them, and the M1's prefetcher can't be switched off.
  5. **Small-size outliers**: ikj at N = 64 and 192, and kji at 192. These runs take about 1 ms or less and need re-running with more repeats.
+
+
+ ## Ramp 2: Tiled matmul, predicted vs measured
+ 
+ **Machine**: same as Ramp 0
+ **Build**: same as Ramp 0, plus `-DBS=<tile size>`
+ **Method**: same harness and checks. `mm_blocked`, built from ikj (the fastest order in Ramp 1). One run per tile size BS = 8, 16, 32, 64, 96, 104, 128, 256 at N = 256, 512, 1024, 1536, 1792, 2000. Raw results in `ramp/matmul/blocked_<BS>.csv`.
+ 
+ ## Prediction (written before running)
+ 
+ ### The problem tiling solves in ikj
+ikj already has good spatial locality- that was the purpose of Ramp 1. We take 1-strides through B in the innermost loop- the data required is right next to each other. 
+However, the way the loop is structured may not have the best temporal locality- data may not be frequently reused once loaded. 
+With this loop, each element in array B is reused only after a long time (since `i` is the first iterating variable that gets set, the next time the same `k` and `j` reoccur is after a whole round of N^2 iterations)
+Tiling should solve this- each `B[k][j]` should be immediately reused for multiple `A[i][k]` elements
+For this, we segregate B into several smaller blocks so the elements `B[k][j]` reoccur more frequently once they do start occurring. 
+ 
+ ### How I tiled it
+
+ I'll have 3 nested loops traversing in the ikj order, but taking leaps the size of each block. 
+ Within this loop, i'll have 3 nested loops running through all the elements within each block in the same ikj order. This loop order keeps the A tile the same, while changing B and C. 
+ 
+ 
+ ### Working set of one block
+ Three tiles = 3*`BS`^2 floats = (3*`BS`^2) / 32 lines <= 1024.
+ Solving for BS = 104.
+ 
+ ### Predicted best tile
+ - Largest BS that fits in L1: around 104
+ - Largest BS that fits in L2: around 1024
+ - Predicted best BS: around 95, since the cache will contain other data too
+ - When BS is too small: Lesser efficiency, since `MNK/16B` determines the miss count- higher the B, lower the miss count
+ - When BS is too large: the arrays will overflow out of the cache, access time slows down, hence efficiency slows too
+ 
+ ### Predicted speed by size range
+ | N | What fits | ikj (measured / expected) | Best blocked (predicted) |
+ |---|---|---|---|
+ | 256 | One matrix (256 KB) is larger than L1; all three fit in L2 | 24.8 | almost the same as ikj, a bit better maybe. ~25 |
+ | 1024 | One matrix is 4 MB; all three together are about the L2 size | 24.6 | Still within L2, maybe a slight increase or the same as ikj |
+ | 1536 | One matrix (9.4 MB) fits in L2; all three do not | 20.8 | An increase back to 24-25 |
+ | 1792, 2000 | One matrix is larger than L2 (past N ≈ 1774) | around 17.5 (expected) | maybe ~23 |
+ 
+ ### Results
+ ![Tiled matmul GFLOP/s vs tile size](ramp/matmul/blocked.png)
+ 
+ GFLOP/s:
+ 
+ | BS \ N | 256 | 512 | 1024 | 1536 | 1792 | 2000 |
+ |---|---|---|---|---|---|---|
+ | 8 | 2.02 | 2.05 | 1.99 | 2.00 | 1.97 | 1.99 |
+ | 16 | 8.63 | 8.67 | 8.40 | 8.77 | 8.58 | 8.56 |
+ | 32 | 7.19 | 13.30 | 12.41 | 13.31 | 13.06 | 13.18 |
+ | 64 | 13.72 | 19.09 | 16.97 | 19.16 | 19.68 | 19.53 |
+ | 96 | 9.01 | 19.34 | 19.18 | 18.65 | **27.90** | 27.13 |
+ | 104 | 8.58 | 17.27 | 16.62 | 16.10 | 20.25 | 20.57 |
+ | 128 | 11.39 | **21.80** | **21.05** | 18.67 | 26.76 | **28.31** |
+ | 256 | 11.90 | 21.09 | 19.65 | **19.05** | 18.37 | 18.95 |
+ | ikj (no tiling) | **24.80** | **24.13** | **24.64** | **20.81** | 20.65 | 21.03 |
+ 
+ ### Analysis
+ 1. Best tile: No single best tile size. However, for all sizes of N other than 256, the peak GFLOP/s occurred at around BS= 96 and 128, but dipped at 104. N=512,1024,1536 cluster together, and N=1792,2000 cluster together independently at BS=96,128. N=256 peaked at BS=64. BS=128 seems to be the overall best tile as the size of N increases. However, only N=1792,2000 benefitted from the blocking and had a GFLOP/s greater than untiled ikj (from ramp 1).
+ 
+ 2. Small tiles: Much lower performance for all sizes of N than 1) other tile sizes 2) untiled ikj loops. The GFLOP/s is also nearly identical for all sizes of N at lower tile sizes. 
+ 
+ 3. Large tiles: Performance varies between different N sizes, but generally increases as tile size increases. Only surpasses untiled ikj performance in large sizes of N. Smaller Ns continue to perform poorly compared to untiled ikj.
+
+ 4. Tiled vs ikj: Tiling only beat untiled at N=1792, 2000 (about 1.35x). Below the L2 size, ikj untiled was faster compared to every tiled implementation. 
+ 
+ 
+ ### After the attempt: Boehm, *Fast Multidimensional Matrix Multiplication on CPU*
+ 1. **He tiles only the k loop, and moves it outermost:** `innerTile → row → inner → column`. One strip of T rows of B stays in cache and is reused for every row of A before he moves to the next strip. Rows of C are revisited once per strip (K/T times). My version (i, k, j tile loops) keeps the A tile instead and revisits B and C.
+ 2. **Splitting a loop does nothing unless part of it moves outward.** `row → innerTile → inner → column` gives exactly the same access order as plain ikj. Tiling = split a loop + move part of it outward, and the move decides which matrix is reused and which is revisited.
+ 3. **His inner loop runs over the full width N, not over the tile size.** That avoids the cost of short inner loops, which is why my BS = 8 and 16 were slow at every N (~2.0 and ~8.6 GFLOP/s).
+ 4. **His prediction missed too.** His working-set estimate gave a tile of ~3.5, but a grid search found 16 fastest. He names loop overhead, prefetching and associativity as reasons. Same lesson as my BS = 128 being fast although 3·T² doesn't fit in L1: with my inner order, one tile step needs the whole B tile but only one row each of A and C (about T² + 2T floats, so T ≤ ~180).
+ 5. **Tiling was his smallest gain:** loop reorder 1512 → 89 ms, tiling 89 → 70 ms (~1.27×), multithreading 70 → 16 ms. That matches my result: ~1.35× past the L2 size, nothing below it.
+ 6. **Multithreading:** he splits C into 256×256 blocks across 8 threads (OpenMP `collapse(2)` on the row and column tile loops). k is not split, so each thread owns its C block and no partial sums need combining.
+ 7. **Not directly comparable:** he compiles with `-ffast-math -march=native` on an x86 i7. I keep `-ffast-math` off.
+
+ ### My Understanding of the Tiling Outer Loop Harness
+ All tiling implementations have some order of outer loops that act as a "harness", directing where the tile in consideration should go next.
+ 
+ **Coverage (correctness).** Each of i, j and k must be covered over its full range, in one of two ways: a harness loop plus an inner compute loop that ranges only over the tile, or an inner compute loop that ranges over the whole matrix.
+ - If the inner compute loops range only over the tile, the harness must contain all three variables. This full harness ensures that every output element in C receives all the multiply and adds it is due to receive, whatever the order of the harness.
+ - If an inner compute loop ranges over the whole matrix, that variable needs no harness loop.
+ 
+ **The anchor (reuse).** It is the order of variables in this harness that determines what matrix acts as the "anchor": the matrix that is used up completely before the harness moves on, so it is never revisited. The anchor is the matrix that does not use the innermost harness variable.
+ 
+ In the harness, say you have ijk before the inner matrix multiplication loops: since i and j are determined first, C becomes the anchor matrix; the k harness loop and the inner ijk loops go through the tiles, but the ij harness ensures that each C tile receives all its multiply and adds before the harness moves on to the next C tile.
+ Hence, C is not revisited, whilst the rest are.
+ And the movement across A and B is determined by the inner traversal variable, k (inner as in, A[i][*k*], B[*k*][j]).
+ 
+ With my ikj implementation, my harness controls i, k and j in that order: meaning A is my anchor matrix and does not get revisited, as determined by i and k. j determines the traversal amongst B and C, over which the anchored A[i][k] partition gets distributed.
+ 
+ With Boehm's implementation, his harness only controls k. His inner i and j loops range over the whole matrix, so they need no harness loops, and coverage still holds. A is his anchor (each A[i][k] is used once). B is revisited for every row, but its strip stays in the cache, so the repeats are hits. C is revisited once per k strip.
+ 
+ **Summary:** coverage decides whether C is correct. The anchor decides how many times each matrix is loaded again, so it decides speed, not correctness.
+ 
+ I figured out this abstraction hoping to find some objectively good harness order/technique, but it appears that all of them have tradeoffs and there's no harness combination that can exploit temporal and spatial locality better than others all the time. Situationally they can beat each other, which is probably why fast libraries don't choose one anchor: they tile at several levels and anchor a different matrix at each. C sits in registers (its running sums stay there for the whole k loop, so C is read and written once per tile and gives many independent accumulators), a block of A in L2, and a thin sliver of B in L1.
+ 
+ ### Questions to investigate next
+ 1. **Why is BS = 104 slower than both 96 and 128 at every N ≥ 512?** One possibility: a row of a 104-wide tile is 416 bytes, which isn't a multiple of the 128-byte line, so tile rows don't line up with cache lines.
+ 2. **Why does BS = 128 dip at N = 1536** (18.67, against 26.76 at 1792)? Possibly conflict misses: one row of the matrix is 6 KB, which is 3 × 2 KB.
+ 3. **Why are BS = 96 and 104 so slow at N = 256** (9.0 and 8.6)? 256 isn't a multiple of either, so each pass ends with a partial edge tile.
+ 4. **Does the working set really follow T² + 2T rather than 3·T²?** Sweep BS = 160 and 192. The T² + 2T model predicts these still fit in L1 (T ≤ ~180), so 160 should stay fast and 192 should start to drop.
+ 5. **Does a different anchor help below the L2 size?** Run the CMU order (harness i, j, k, anchoring C, which is read and written) and Boehm's k-only tiling on the same harness, and compare them with my i, k, j order.
+ 6. **Next stage:** tiling at several levels, with a small C tile held in NEON registers (week 6). This is where tiling should beat untiled ikj at every N.
+
  
  ### What's mine
  The kernels (`mm_naive` and the six loop orders), `peak_flops.c`, the predictions and the measurements are mine.
